@@ -1,0 +1,15 @@
+[source.crates-io]
+replace-with = "rsproxy-sparse"
+
+[source.rsproxy-sparse]
+registry = "sparse+https://rsproxy.cn/index/"
+
+[net]
+git-fetch-with-cli = true
+
+[patch.crates-io]
+# Windres from the bundled MinGW toolchain breaks when the workspace path
+# contains spaces (it forwards unquoted paths to cc1). The RC file used by
+# Tauri has no #include directives, so the preprocessor-triggering
+# --include-dir argument is removed in the vendored copy below.
+embed-resource = { path = "vendor/embed-resource" }
