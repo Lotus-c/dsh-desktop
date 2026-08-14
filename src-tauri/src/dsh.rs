@@ -68,14 +68,18 @@ fn node_version(exe: &Path) -> Result<String, String> {
     }
 }
 
+/// Windows distributions ship npm next to `node.exe`; macOS/Linux ones keep the
+/// executable in `bin/` and the modules in `../lib/node_modules`.
 fn npm_cli_for(node_exe: &Path) -> Option<PathBuf> {
     let base = node_exe.parent()?;
-    let p = base
-        .join("node_modules")
-        .join("npm")
-        .join("bin")
-        .join("npm-cli.js");
-    p.exists().then_some(p)
+    let mut roots = vec![base.join("node_modules")];
+    if let Some(prefix) = base.parent() {
+        roots.push(prefix.join("lib").join("node_modules"));
+    }
+    roots
+        .into_iter()
+        .map(|root| root.join("npm").join("bin").join("npm-cli.js"))
+        .find(|p| p.is_file())
 }
 
 #[cfg(windows)]
@@ -88,30 +92,101 @@ fn node_exe_name() -> &'static str {
     "node"
 }
 
-fn find_system_node() -> Option<PathBuf> {
+/// Path to `node` inside an unpacked distribution. Windows archives keep it at
+/// the root, macOS/Linux tarballs put it under `bin/`.
+fn dist_node_exe(root: &Path) -> PathBuf {
+    if cfg!(windows) {
+        root.join(node_exe_name())
+    } else {
+        root.join("bin").join(node_exe_name())
+    }
+}
+
+/// Numeric components of a directory name like `v24.11.0`, so version
+/// directories sort by value instead of lexically (`v9` before `v24`).
+fn version_key(name: &str) -> Vec<u32> {
+    name.trim_start_matches('v')
+        .split('.')
+        .map(|s| s.parse::<u32>().unwrap_or(0))
+        .collect()
+}
+
+/// `bin` directories under a version-manager root such as
+/// `~/.nvm/versions/node`, newest version first.
+fn version_manager_bins(root: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut versions: Vec<(Vec<u32>, PathBuf)> = entries
+        .flatten()
+        .map(|e| (version_key(&e.file_name().to_string_lossy()), e.path()))
+        .collect();
+    versions.sort_by(|a, b| b.0.cmp(&a.0));
+    versions
+        .into_iter()
+        // nvm keeps the binary in `<version>/bin`, fnm in
+        // `<version>/installation/bin`.
+        .flat_map(|(_, p)| [p.join("bin"), p.join("installation").join("bin")])
+        .collect()
+}
+
+/// Locations to search beyond PATH. A desktop-launched app on macOS/Linux only
+/// inherits launchd's minimal PATH (`/usr/bin:/bin:/usr/sbin:/sbin`), so
+/// Homebrew, nvm, fnm and Volta installs are invisible without an explicit
+/// lookup. Paths that do not apply to the running platform simply miss.
+fn fallback_node_dirs() -> Vec<PathBuf> {
+    let mut dirs = vec![
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+    ];
+    if let Some(home) = dirs::home_dir() {
+        dirs.push(home.join(".volta").join("bin"));
+        for root in [
+            home.join(".nvm").join("versions").join("node"),
+            home.join(".local").join("share").join("fnm").join("node-versions"),
+            home.join("Library")
+                .join("Application Support")
+                .join("fnm")
+                .join("node-versions"),
+        ] {
+            dirs.extend(version_manager_bins(&root));
+        }
+    }
+    dirs
+}
+
+/// Every Node executable worth probing, in priority order. Only the caller can
+/// tell which one satisfies the version requirement, so all of them are
+/// returned rather than just the first found.
+fn find_system_nodes() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut exes: Vec<PathBuf> = Vec::new();
+
+    // An explicit override wins, and may name either the binary or its dir.
     if let Ok(p) = std::env::var("DSH_NODE_PATH") {
         let p = PathBuf::from(p);
         if p.is_file() {
-            return Some(p);
-        }
-        let q = p.join(node_exe_name());
-        if q.is_file() {
-            return Some(q);
+            exes.push(p);
+        } else {
+            dirs.push(p);
         }
     }
     if let Ok(paths) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&paths) {
-            let exe = dir.join(node_exe_name());
-            if exe.is_file() {
-                return Some(exe);
-            }
+        dirs.extend(std::env::split_paths(&paths));
+    }
+    dirs.extend(fallback_node_dirs());
+
+    for dir in dirs {
+        let exe = dir.join(node_exe_name());
+        if exe.is_file() && !exes.contains(&exe) {
+            exes.push(exe);
         }
     }
-    None
+    exes
 }
 
 pub fn provision(logger: &Logger, progress: &dyn Fn(&str)) -> Result<NodeRuntime, String> {
-    let managed_exe = runtime_dir().join("node").join(node_exe_name());
+    let managed_exe = dist_node_exe(&runtime_dir().join("node"));
     if managed_exe.is_file() {
         let mut last_err = String::new();
         for attempt in 0..3 {
@@ -155,31 +230,29 @@ pub fn provision(logger: &Logger, progress: &dyn Fn(&str)) -> Result<NodeRuntime
         logger.log("info", "no managed node found");
     }
 
-    if let Some(exe) = find_system_node() {
+    for exe in find_system_nodes() {
         match node_version(&exe) {
-            Ok(v) => {
-                if version_ok(&v) {
+            Ok(v) if version_ok(&v) => match npm_cli_for(&exe) {
+                Some(npm) => {
                     logger.log("info", &format!("using system node {v} at {}", exe.display()));
-                    if let Some(npm) = npm_cli_for(&exe) {
-                        return Ok(NodeRuntime { exe, npm_cli: npm });
-                    }
-                    logger.log("warn", "system node is valid but npm-cli.js is missing");
-                } else {
-                    logger.log(
-                        "info",
-                        &format!(
-                            "system node {v} at {} does not meet the version requirement",
-                            exe.display()
-                        ),
-                    );
+                    return Ok(NodeRuntime { exe, npm_cli: npm });
                 }
-            }
-            Err(e) => {
-                logger.log(
+                None => logger.log(
                     "warn",
-                    &format!("system node probe failed at {}: {e}", exe.display()),
-                );
-            }
+                    &format!("system node {v} at {} has no npm-cli.js", exe.display()),
+                ),
+            },
+            Ok(v) => logger.log(
+                "info",
+                &format!(
+                    "system node {v} at {} does not meet the version requirement",
+                    exe.display()
+                ),
+            ),
+            Err(e) => logger.log(
+                "warn",
+                &format!("system node probe failed at {}: {e}", exe.display()),
+            ),
         }
     }
 
@@ -298,15 +371,11 @@ fn download_node(logger: &Logger, progress: &dyn Fn(&str)) -> Result<NodeRuntime
     let _ = fs::remove_file(&zip);
     let _ = fs::remove_dir_all(&extract);
 
-    let exe = node_dir.join(node_exe_name());
-    let npm = node_dir
-        .join("node_modules")
-        .join("npm")
-        .join("bin")
-        .join("npm-cli.js");
-    if !exe.is_file() || !npm.is_file() {
-        return Err("Node 运行时文件不完整".into());
+    let exe = dist_node_exe(&node_dir);
+    if !exe.is_file() {
+        return Err(format!("Node 运行时文件不完整：缺少 {}", exe.display()));
     }
+    let npm = npm_cli_for(&exe).ok_or("Node 运行时缺少 npm-cli.js")?;
     logger.log("info", &format!("node provisioned at {}", exe.display()));
     Ok(NodeRuntime {
         exe,
@@ -497,5 +566,86 @@ pub fn kill_pid(pid: u32) {
         cmd.arg(pid.to_string());
         silent(&mut cmd);
         let _ = cmd.status();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_root(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(name);
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("failed to create temp dir");
+        root
+    }
+
+    fn touch(path: &Path) {
+        fs::create_dir_all(path.parent().unwrap()).expect("failed to create parent dir");
+        fs::write(path, "").expect("failed to write file");
+    }
+
+    #[test]
+    fn version_gate_accepts_only_supported_releases() {
+        assert!(version_ok("24.19.0"));
+        assert!(version_ok("22.19.0"));
+        assert!(!version_ok("22.18.9"));
+        // Odd-numbered releases never become LTS, so they are not accepted.
+        assert!(!version_ok("23.11.0"));
+        assert!(!version_ok("18.20.4"));
+        assert!(!version_ok("not-a-version"));
+    }
+
+    /// Guards the layout bug this module got wrong: macOS/Linux tarballs keep
+    /// npm under `lib/node_modules`, not beside the executable the way Windows
+    /// archives do.
+    #[test]
+    fn npm_cli_resolves_in_both_distribution_layouts() {
+        let root = temp_root("dsh-npm-layout");
+
+        let posix_exe = root.join("posix").join("bin").join("node");
+        let posix_npm = root
+            .join("posix")
+            .join("lib")
+            .join("node_modules")
+            .join("npm")
+            .join("bin")
+            .join("npm-cli.js");
+        touch(&posix_exe);
+        touch(&posix_npm);
+        assert_eq!(npm_cli_for(&posix_exe), Some(posix_npm));
+
+        let win_exe = root.join("win").join("node.exe");
+        let win_npm = root
+            .join("win")
+            .join("node_modules")
+            .join("npm")
+            .join("bin")
+            .join("npm-cli.js");
+        touch(&win_exe);
+        touch(&win_npm);
+        assert_eq!(npm_cli_for(&win_exe), Some(win_npm));
+
+        let bare_exe = root.join("bare").join("bin").join("node");
+        touch(&bare_exe);
+        assert_eq!(npm_cli_for(&bare_exe), None);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Version directories must be ordered numerically: sorting them as text
+    /// would hand back v16 before v24 and trigger a needless download.
+    #[test]
+    fn version_manager_bins_are_newest_first() {
+        let root = temp_root("dsh-version-order");
+        for v in ["v16.19.0", "v22.7.0", "v24.11.0"] {
+            fs::create_dir_all(root.join(v).join("bin")).expect("failed to create version dir");
+        }
+
+        let bins = version_manager_bins(&root);
+        assert_eq!(bins.first(), Some(&root.join("v24.11.0").join("bin")));
+        assert!(bins.contains(&root.join("v22.7.0").join("bin")));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
